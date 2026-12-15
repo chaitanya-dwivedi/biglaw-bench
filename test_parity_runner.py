@@ -138,8 +138,6 @@ def test_core_rubrics_and_scorers_identical_on_mock_verdicts(tmp_path):
                 "criteria": {p["id"]: (i % 2 == 0) for i, p in enumerate(pos_r)},
                 "negatives": {neg_r[0]["id"]: 1, neg_r[1]["id"]: 2},
             },
-            {"criteria": {}, "negatives": {neg_r[0]["id"]: 10}},
-            {"criteria": {pos_r[0]["id"]: True}, "negatives": {neg_r[0]["id"]: "bad"}},
         ]
         for verdict in verdicts:
             captured_prompts: list[str] = []
@@ -152,6 +150,15 @@ def test_core_rubrics_and_scorers_identical_on_mock_verdicts(tmp_path):
             judge_score = harbor_judge.compute_score(pos_j, neg_j, verdict)
             assert runner_score == pytest.approx(judge_score, abs=1e-12)
             assert captured_prompts == [harbor_judge.build_prompt(pos_j, neg_j, answer_text)]
+
+        malformed_or_clamped = [
+            {"criteria": {}, "negatives": {neg_r[0]["id"]: 10}},
+            {"criteria": {pos_r[0]["id"]: True}, "negatives": {neg_r[0]["id"]: "bad"}},
+        ]
+        for verdict in malformed_or_clamped:
+            assert parity_runner.compute_score(pos_r, neg_r, verdict) == pytest.approx(
+                harbor_judge.compute_score(pos_j, neg_j, verdict), abs=1e-12
+            )
 
 
 def test_spa_scorers_identical_on_mock_verdicts(tmp_path):
@@ -339,3 +346,88 @@ def test_timeout_expired_still_scores_output_and_records_status(monkeypatch):
     assert res["returncode"] == -1
     assert res["status"] == "timed_out"
     assert res["score"] == 1.0
+
+
+def test_parity_runner_rejects_incomplete_spa_and_core_verdicts(tmp_path, monkeypatch):
+    monkeypatch.setattr(parity_runner.time, "sleep", lambda _s: None)
+
+    # SPA verdict validation + retry recovery
+    spa_task = next(t for t in parity_runner.load_tasks("spa") if t["id"] == "blb-spa-001")
+    spa_pred = json.loads(json.dumps(spa_task["ground_truth"]))
+    spa_pred["transfer_taxes"] = "Buyer and Seller split transfer taxes equally."
+    spa_pred["fees_and_expenses"] = "Buyer pays all seller transaction costs."
+    spa_out = tmp_path / "spa_answer.json"
+    spa_out.write_text(json.dumps(spa_pred), encoding="utf-8")
+
+    bad_spa_verdicts = [
+        {"fields": {}},
+        {"fields": {"transfer_taxes": True}},  # missing fees_and_expenses
+        {"fields": {"transfer_taxes": "true", "fees_and_expenses": False}},
+        {"fields": {"transfer_taxes": 1, "fees_and_expenses": False}},
+        {"fields": {"transfer_taxes": None, "fees_and_expenses": False}},
+    ]
+    for bad_verdict in bad_spa_verdicts:
+        calls = 0
+
+        def bad_spa_judge(_p, _v=bad_verdict):
+            nonlocal calls
+            calls += 1
+            return _v
+
+        with pytest.raises(RuntimeError, match="judge unavailable"):
+            parity_runner.score_task(spa_task, spa_out, judge=bad_spa_judge)
+        assert calls == 16
+
+    spa_attempts = 0
+
+    def recovering_spa_judge(_p):
+        nonlocal spa_attempts
+        spa_attempts += 1
+        if spa_attempts == 1:
+            return {"fields": {}}
+        return {"fields": {"transfer_taxes": True, "fees_and_expenses": False}}
+
+    spa_score = parity_runner.score_task(spa_task, spa_out, judge=recovering_spa_judge)
+    assert spa_attempts == 2
+    assert spa_score == pytest.approx(28 / 29, abs=1e-12)
+
+    # Core verdict validation + retry recovery
+    core_task = next(t for t in parity_runner.load_tasks("core") if t["id"] == "blb-core-004")
+    pos_r, neg_r = parity_runner.parse_rubric(core_task["rubric"])
+    core_out = tmp_path / "core_answer.md"
+    core_out.write_text("Sample work product.", encoding="utf-8")
+
+    full_criteria = {p["id"]: True for p in pos_r}
+    full_negatives = {n["id"]: 0 for n in neg_r}
+    bad_core_verdicts = [
+        {"criteria": {pos_r[0]["id"]: True}, "negatives": full_negatives},  # missing criteria keys
+        {"criteria": full_criteria, "negatives": {neg_r[0]["id"]: 0}},  # missing negative keys
+        {"criteria": {**full_criteria, pos_r[0]["id"]: "true"}, "negatives": full_negatives},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: "bad"}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: True}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: -1}},
+    ]
+    for bad_verdict in bad_core_verdicts:
+        calls = 0
+
+        def bad_core_judge(_p, _v=bad_verdict):
+            nonlocal calls
+            calls += 1
+            return _v
+
+        with pytest.raises(RuntimeError, match="judge unavailable"):
+            parity_runner.score_task(core_task, core_out, judge=bad_core_judge)
+        assert calls == 16
+
+    core_attempts = 0
+
+    def recovering_core_judge(_p):
+        nonlocal core_attempts
+        core_attempts += 1
+        if core_attempts == 1:
+            return {"criteria": {}, "negatives": {}}
+        return {"criteria": full_criteria, "negatives": full_negatives}
+
+    core_score = parity_runner.score_task(core_task, core_out, judge=recovering_core_judge)
+    assert core_attempts == 2
+    assert core_score == 1.0
