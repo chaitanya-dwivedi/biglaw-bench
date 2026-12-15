@@ -360,8 +360,13 @@ def test_parity_runner_rejects_incomplete_spa_and_core_verdicts(tmp_path, monkey
     spa_out.write_text(json.dumps(spa_pred), encoding="utf-8")
 
     bad_spa_verdicts = [
+        [],
+        None,
+        "ok",
+        42,
         {"fields": {}},
         {"fields": {"transfer_taxes": True}},  # missing fees_and_expenses
+        {"fields": {"transfer_taxes": True, "fees_and_expenses": False, "extra_field": True}},
         {"fields": {"transfer_taxes": "true", "fees_and_expenses": False}},
         {"fields": {"transfer_taxes": 1, "fees_and_expenses": False}},
         {"fields": {"transfer_taxes": None, "fees_and_expenses": False}},
@@ -400,12 +405,24 @@ def test_parity_runner_rejects_incomplete_spa_and_core_verdicts(tmp_path, monkey
     full_criteria = {p["id"]: True for p in pos_r}
     full_negatives = {n["id"]: 0 for n in neg_r}
     bad_core_verdicts = [
+        [],
+        None,
+        "ok",
+        42,
         {"criteria": {pos_r[0]["id"]: True}, "negatives": full_negatives},  # missing criteria keys
+        {"criteria": {**full_criteria, "p_extra": True}, "negatives": full_negatives},  # extra criteria key
         {"criteria": full_criteria, "negatives": {neg_r[0]["id"]: 0}},  # missing negative keys
+        {"criteria": full_criteria, "negatives": {**full_negatives, "n_extra": 0}},  # extra negative key
         {"criteria": {**full_criteria, pos_r[0]["id"]: "true"}, "negatives": full_negatives},
-        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: "bad"}},
-        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: True}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: 1.5}},
         {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: -1}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: True}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: False}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: float("nan")}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: float("inf")}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: float("-inf")}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: "bad"}},
+        {"criteria": full_criteria, "negatives": {**full_negatives, neg_r[0]["id"]: None}},
     ]
     for bad_verdict in bad_core_verdicts:
         calls = 0
@@ -431,3 +448,43 @@ def test_parity_runner_rejects_incomplete_spa_and_core_verdicts(tmp_path, monkey
     core_score = parity_runner.score_task(core_task, core_out, judge=recovering_core_judge)
     assert core_attempts == 2
     assert core_score == 1.0
+
+
+def test_parity_runner_missing_judge_api_key_fails_fast(tmp_path, monkeypatch):
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
+    sleep_calls = []
+    monkeypatch.setattr(parity_runner.time, "sleep", lambda s: sleep_calls.append(s))
+
+    spa_task = next(t for t in parity_runner.load_tasks("spa") if t["id"] == "blb-spa-001")
+    spa_pred = json.loads(json.dumps(spa_task["ground_truth"]))
+    spa_pred["transfer_taxes"] = "Buyer and Seller split transfer taxes equally."
+    spa_out = tmp_path / "spa_answer.json"
+    spa_out.write_text(json.dumps(spa_pred), encoding="utf-8")
+
+    spa_calls = 0
+
+    def counting_spa_judge(prompt):
+        nonlocal spa_calls
+        spa_calls += 1
+        return parity_runner.call_judge(prompt)
+
+    with pytest.raises(parity_runner.JudgeConfigError, match="JUDGE_API_KEY is not set"):
+        parity_runner.score_task(spa_task, spa_out, judge=counting_spa_judge)
+    assert spa_calls == 1
+    assert sleep_calls == []
+
+    core_task = next(t for t in parity_runner.load_tasks("core") if t["id"] == "blb-core-004")
+    core_out = tmp_path / "core_answer.md"
+    core_out.write_text("Sample work product.", encoding="utf-8")
+
+    core_calls = 0
+
+    def counting_core_judge(prompt):
+        nonlocal core_calls
+        core_calls += 1
+        return parity_runner.call_judge(prompt)
+
+    with pytest.raises(parity_runner.JudgeConfigError, match="JUDGE_API_KEY is not set"):
+        parity_runner.score_task(core_task, core_out, judge=counting_core_judge)
+    assert core_calls == 1
+    assert sleep_calls == []

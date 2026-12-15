@@ -21,7 +21,6 @@ import csv
 from datetime import datetime
 import io
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -349,12 +348,16 @@ def build_prompt(positives, negatives, answer: str) -> str:
 build_core_prompt = build_prompt
 
 
+class JudgeConfigError(RuntimeError):
+    """Non-retryable judge configuration error (e.g., missing JUDGE_API_KEY)."""
+
+
 def call_judge(prompt: str) -> dict:
     key = os.environ.get("JUDGE_API_KEY", "")
     base = os.environ.get("JUDGE_BASE_URL", DEFAULT_JUDGE_BASE_URL).rstrip("/")
     model = os.environ.get("JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
     if not key:
-        raise RuntimeError("JUDGE_API_KEY is not set")
+        raise JudgeConfigError("JUDGE_API_KEY is not set")
     url = base + "/chat/completions" if base.endswith("/v1") else base + "/v1/chat/completions"
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request(url, data=body, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
@@ -537,9 +540,9 @@ def _validate_core_verdict(verdict, positives, negatives) -> dict:
             f"Core judge verdict negatives mismatch (missing={missing}, unexpected={unexpected})"
         )
     for nid, val in neg_counts.items():
-        if not (isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0):
+        if not (isinstance(val, int) and not isinstance(val, bool) and val >= 0):
             raise ValueError(
-                f"Core judge verdict negative '{nid}' must be non-negative finite number, got {val!r}"
+                f"Core judge verdict negative '{nid}' must be non-negative integer, got {val!r}"
             )
     return verdict
 
@@ -570,6 +573,8 @@ def score_spa(ground_truth: dict, prediction: dict, judge=None) -> tuple[float, 
             try:
                 judged_fields = _validate_spa_verdict(judge(prompt), expected_fields)
                 break
+            except JudgeConfigError:
+                raise
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 print(f"judge attempt {attempt+1} failed: {e}", file=sys.stderr)
@@ -599,6 +604,8 @@ def score_task(task: dict, out_path: Path, judge=call_judge) -> float:
             try:
                 verdict = _validate_core_verdict(judge(prompt), pos, neg)
                 break
+            except JudgeConfigError:
+                raise
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 print(f"judge attempt {attempt+1} failed: {e}", file=sys.stderr)
