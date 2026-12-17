@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shlex
 import sys
 
@@ -488,3 +489,270 @@ def test_parity_runner_missing_judge_api_key_fails_fast(tmp_path, monkeypatch):
         parity_runner.score_task(core_task, core_out, judge=counting_core_judge)
     assert core_calls == 1
     assert sleep_calls == []
+
+
+def _format_party_positive_variant(party: dict, idx: int) -> dict:
+    na_variants = ["", "none", "N/A", None]
+    out = {}
+    for j, attr in enumerate(parity_runner.PARTY_ATTRS):
+        val = party.get(attr)
+        if parity_runner._is_na(val):
+            out[attr] = na_variants[(idx + j) % len(na_variants)]
+        elif attr == "name":
+            out[attr] = re.sub(r"\.(?=\s|$)", "", val.replace(", ", " ")).upper()
+        elif attr == "entity_type":
+            out[attr] = f"  {val.upper()}.  "
+        else:
+            out[attr] = f"{val.lower()}."
+    return out
+
+
+def test_spa_party_positive_formatting_controls_all_10_tasks_symmetric(tmp_path):
+    """Positive intra-attribute party formatting variants match deterministically across all 10 SPA tasks in both scorers."""
+    assert not hasattr(parity_runner, "_party_tokens")
+    assert not hasattr(harbor_judge, "_party_tokens")
+
+    def fail_if_called(_prompt: str) -> dict:
+        raise AssertionError("Judge should not be called on positive party formatting variants")
+
+    tasks = parity_runner.load_tasks("spa")
+    assert len(tasks) == 10
+
+    for idx, task in enumerate(tasks):
+        tid = task["id"]
+        gt = task["ground_truth"]
+        pred = json.loads(json.dumps(gt))
+        for field_idx, pf in enumerate(("purchaser", "seller", "company")):
+            pred[pf] = _format_party_positive_variant(gt[pf], idx + field_idx)
+
+        out_path = tmp_path / f"{tid}_pos.json"
+        out_path.write_text(json.dumps(pred), encoding="utf-8")
+        r_score = parity_runner.score_task(task, out_path, judge=fail_if_called)
+        j_score, j_results = harbor_judge.score_spa(gt, pred, judge=fail_if_called)
+        assert r_score == j_score == 1.0, tid
+        assert all(j_results.values()), tid
+
+    # Explicit HealthEquity Inc / Pfizer Inc. / token-order controls
+    positive_pairs = [
+        (
+            {"name": "HealthEquity, Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"},
+            {"name": "HealthEquity Inc", "entity_type": "Corporation", "jurisdiction": "delaware."},
+        ),
+        (
+            {"name": "Pfizer, Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"},
+            {"name": "Pfizer Inc.", "entity_type": "Corporation", "jurisdiction": "Delaware"},
+        ),
+    ]
+    for exp, act in positive_pairs:
+        assert parity_runner._fields_match_deterministic("purchaser", exp, act) is True
+        assert harbor_judge._fields_match_deterministic("purchaser", exp, act) is True
+
+    # Reversed token order inside name must not match deterministically
+    rev_exp = {"name": "Pfizer, Inc.", "entity_type": "corporation", "jurisdiction": "Delaware"}
+    rev_act = {"name": "Inc. Pfizer", "entity_type": "corporation", "jurisdiction": "Delaware"}
+    assert parity_runner._fields_match_deterministic("seller", rev_exp, rev_act) is False
+    assert harbor_judge._fields_match_deterministic("seller", rev_exp, rev_act) is False
+
+
+def test_spa_party_cross_field_swaps_all_10_tasks_symmetric(tmp_path):
+    """Cross-field party swaps fail deterministically (zero judge calls) identically in parity_runner and judge.py."""
+
+    def fail_if_called(_prompt: str) -> dict:
+        raise AssertionError("Judge should not be called for deterministic cross-field party swaps")
+
+    tasks = parity_runner.load_tasks("spa")
+    assert len(tasks) == 10
+
+    distinct_ej_count = 0
+    for task in tasks:
+        tid = task["id"]
+        gt = task["ground_truth"]
+
+        # 1) name <-> jurisdiction across all 10 SPA tasks -> 26/29 each (including 3 N/A-jurisdiction fields)
+        swapped_nj = json.loads(json.dumps(gt))
+        for pf in ("purchaser", "seller", "company"):
+            swapped_nj[pf]["name"], swapped_nj[pf]["jurisdiction"] = (
+                swapped_nj[pf]["jurisdiction"],
+                swapped_nj[pf]["name"],
+            )
+        p_nj = tmp_path / f"{tid}_nj.json"
+        p_nj.write_text(json.dumps(swapped_nj), encoding="utf-8")
+        r_nj = parity_runner.score_task(task, p_nj, judge=fail_if_called)
+        j_nj, j_nj_res = harbor_judge.score_spa(gt, swapped_nj, judge=fail_if_called)
+        assert r_nj == pytest.approx(26 / 29, abs=1e-12), tid
+        assert r_nj == pytest.approx(j_nj, abs=1e-12), tid
+        assert j_nj_res["purchaser"] is False and j_nj_res["seller"] is False and j_nj_res["company"] is False
+
+        # 2) name <-> entity_type across all 10 SPA tasks -> 26/29 each
+        swapped_ne = json.loads(json.dumps(gt))
+        for pf in ("purchaser", "seller", "company"):
+            swapped_ne[pf]["name"], swapped_ne[pf]["entity_type"] = (
+                swapped_ne[pf]["entity_type"],
+                swapped_ne[pf]["name"],
+            )
+        p_ne = tmp_path / f"{tid}_ne.json"
+        p_ne.write_text(json.dumps(swapped_ne), encoding="utf-8")
+        r_ne = parity_runner.score_task(task, p_ne, judge=fail_if_called)
+        j_ne, _ = harbor_judge.score_spa(gt, swapped_ne, judge=fail_if_called)
+        assert r_ne == pytest.approx(26 / 29, abs=1e-12), tid
+        assert r_ne == pytest.approx(j_ne, abs=1e-12), tid
+
+        # 3) entity_type <-> jurisdiction (distinct attrs fail deterministically; N/A <-> N/A stays True)
+        swapped_ej = json.loads(json.dumps(gt))
+        task_distinct = 0
+        for pf in ("purchaser", "seller", "company"):
+            swapped_ej[pf]["entity_type"], swapped_ej[pf]["jurisdiction"] = (
+                swapped_ej[pf]["jurisdiction"],
+                swapped_ej[pf]["entity_type"],
+            )
+            if parity_runner._party_attr_norm(gt[pf]["entity_type"]) != parity_runner._party_attr_norm(
+                gt[pf]["jurisdiction"]
+            ):
+                task_distinct += 1
+        distinct_ej_count += task_distinct
+        p_ej = tmp_path / f"{tid}_ej.json"
+        p_ej.write_text(json.dumps(swapped_ej), encoding="utf-8")
+        r_ej = parity_runner.score_task(task, p_ej, judge=fail_if_called)
+        j_ej, _ = harbor_judge.score_spa(gt, swapped_ej, judge=fail_if_called)
+        assert r_ej == pytest.approx((29 - task_distinct) / 29, abs=1e-12), tid
+        assert r_ej == pytest.approx(j_ej, abs=1e-12), tid
+
+        # 4) Left & right 3-cycle rotations across all 10 SPA tasks -> 26/29 each
+        for direction in ("left", "right"):
+            rot = json.loads(json.dumps(gt))
+            for pf in ("purchaser", "seller", "company"):
+                p = gt[pf]
+                if direction == "left":
+                    rot[pf] = {
+                        "name": p["entity_type"],
+                        "entity_type": p["jurisdiction"],
+                        "jurisdiction": p["name"],
+                    }
+                else:
+                    rot[pf] = {
+                        "name": p["jurisdiction"],
+                        "entity_type": p["name"],
+                        "jurisdiction": p["entity_type"],
+                    }
+            p_rot = tmp_path / f"{tid}_rot_{direction}.json"
+            p_rot.write_text(json.dumps(rot), encoding="utf-8")
+            r_rot = parity_runner.score_task(task, p_rot, judge=fail_if_called)
+            j_rot, _ = harbor_judge.score_spa(gt, rot, judge=fail_if_called)
+            assert r_rot == pytest.approx(26 / 29, abs=1e-12), (tid, direction)
+            assert r_rot == pytest.approx(j_rot, abs=1e-12), (tid, direction)
+
+    assert distinct_ej_count == 27
+
+    # 5) Swap + formatting drift on blb-spa-009.seller (Pfizer, Inc. / Delaware)
+    spa009 = next(t for t in tasks if t["id"] == "blb-spa-009")
+    drift_pred = json.loads(json.dumps(spa009["ground_truth"]))
+    drift_pred["seller"] = {"name": "delaware", "entity_type": "Corporation", "jurisdiction": "Pfizer Inc"}
+    p_drift = tmp_path / "spa009_drift.json"
+    p_drift.write_text(json.dumps(drift_pred), encoding="utf-8")
+    r_drift = parity_runner.score_task(spa009, p_drift, judge=fail_if_called)
+    j_drift, j_drift_res = harbor_judge.score_spa(spa009["ground_truth"], drift_pred, judge=fail_if_called)
+    assert r_drift == pytest.approx(28 / 29, abs=1e-12)
+    assert r_drift == pytest.approx(j_drift, abs=1e-12)
+    assert j_drift_res["seller"] is False
+
+
+def test_spa_party_non_swap_fallback_and_prompt_symmetric(tmp_path):
+    """Non-swap party mismatches route to judge with identical prompts containing attribute-boundary guidance."""
+    tasks = parity_runner.load_tasks("spa")
+    spa001 = next(t for t in tasks if t["id"] == "blb-spa-001")
+    spa008 = next(t for t in tasks if t["id"] == "blb-spa-008")
+
+    expected_sentence = (
+        "For structured party objects (purchaser, seller, company), enforce attribute boundaries: "
+        "name, entity_type, and jurisdiction must each hold the right attribute; mark false if "
+        "values are swapped across attributes, placed in the wrong attribute, or not structured into those fields."
+    )
+
+    cases = [
+        (
+            "redundant_jurisdiction_in_entity_type",
+            spa001,
+            spa001["ground_truth"],
+            "purchaser",
+            {"name": "HealthEquity, Inc.", "entity_type": "Delaware corporation", "jurisdiction": "Delaware"},
+            True,
+        ),
+        (
+            "truncated_company_name_matching_jurisdiction",
+            {
+                **spa001,
+                "ground_truth": {
+                    **spa001["ground_truth"],
+                    "company": {"name": "Delaware Corp.", "entity_type": "corporation", "jurisdiction": "Delaware"},
+                },
+            },
+            {
+                **spa001["ground_truth"],
+                "company": {"name": "Delaware Corp.", "entity_type": "corporation", "jurisdiction": "Delaware"},
+            },
+            "company",
+            {"name": "Delaware", "entity_type": "corporation", "jurisdiction": "Delaware"},
+            False,
+        ),
+        (
+            "flat_string_party_vs_dict",
+            spa001,
+            spa001["ground_truth"],
+            "purchaser",
+            "HealthEquity, Inc. Delaware corporation",
+            False,
+        ),
+        (
+            "punctuation_only_vs_na",
+            spa008,
+            spa008["ground_truth"],
+            "seller",
+            {
+                "name": spa008["ground_truth"]["seller"]["name"],
+                "entity_type": "???",
+                "jurisdiction": "N/A",
+            },
+            False,
+        ),
+        (
+            "paraphrased_swap",
+            spa001,
+            spa001["ground_truth"],
+            "purchaser",
+            {"name": "State of Delaware", "entity_type": "corporation", "jurisdiction": "HealthEquity Incorporated"},
+            False,
+        ),
+    ]
+
+    for label, task_obj, gt, field_id, pred_val, verdict_bool in cases:
+        pred = json.loads(json.dumps(gt))
+        pred[field_id] = pred_val
+
+        assert parity_runner._fields_match_deterministic(field_id, gt[field_id], pred_val) is False, label
+        assert harbor_judge._fields_match_deterministic(field_id, gt[field_id], pred_val) is False, label
+        assert parity_runner._is_party_cross_field_swap(gt[field_id], pred_val) is False, label
+        assert harbor_judge._is_party_cross_field_swap(gt[field_id], pred_val) is False, label
+
+        r_prompts: list[str] = []
+        j_prompts: list[str] = []
+        out_path = tmp_path / f"{label}.json"
+        out_path.write_text(json.dumps(pred), encoding="utf-8")
+
+        verdict = {"fields": {field_id: verdict_bool}}
+        r_score = parity_runner.score_task(
+            task_obj,
+            out_path,
+            judge=lambda p, _v=verdict, _rp=r_prompts: (_rp.append(p), _v)[1],
+        )
+        j_score, j_res = harbor_judge.score_spa(
+            gt,
+            pred,
+            judge=lambda p, _v=verdict, _jp=j_prompts: (_jp.append(p), _v)[1],
+        )
+        assert len(r_prompts) == 1, label
+        assert r_prompts == j_prompts, label
+        assert expected_sentence in r_prompts[0], label
+        assert j_res[field_id] is verdict_bool, label
+        expected_score = 1.0 if verdict_bool else (28 / 29)
+        assert r_score == pytest.approx(expected_score, abs=1e-12), label
+        assert j_score == pytest.approx(expected_score, abs=1e-12), label
