@@ -125,32 +125,46 @@ def test_core_rubrics_and_scorers_identical_on_mock_verdicts(tmp_path):
         assert pos_r == pos_j
         assert neg_r == neg_j
 
-        answer_text = "Sample work product citing source documents.\n"
-        out_path = tmp_path / f"{tid}_answer.md"
-        out_path.write_text(answer_text, encoding="utf-8")
-
-        assert parity_runner.build_prompt(pos_r, neg_r, answer_text) == harbor_judge.build_prompt(
-            pos_j, neg_j, answer_text
+        answer_texts = (
+            ["Sample work product citing source documents.\n", " ".join(["word"] * 850) + "\n"]
+            if tid == "blb-core-019"
+            else ["Sample work product citing source documents.\n"]
         )
+        for ans_idx, answer_text in enumerate(answer_texts):
+            out_path = tmp_path / f"{tid}_answer_{ans_idx}.md"
+            out_path.write_text(answer_text, encoding="utf-8")
 
-        verdicts = [
-            {"criteria": {p["id"]: True for p in pos_r}, "negatives": {n["id"]: 0 for n in neg_r}},
-            {
-                "criteria": {p["id"]: (i % 2 == 0) for i, p in enumerate(pos_r)},
-                "negatives": {neg_r[0]["id"]: 1, neg_r[1]["id"]: 2},
-            },
-        ]
-        for verdict in verdicts:
-            captured_prompts: list[str] = []
+            assert parity_runner.build_prompt(pos_r, neg_r, answer_text) == harbor_judge.build_prompt(
+                pos_j, neg_j, answer_text
+            )
 
-            def fake_judge(prompt: str, _v=verdict) -> dict:
-                captured_prompts.append(prompt)
-                return _v
+            llm_neg_r, det_neg_r = parity_runner._split_negatives(neg_r, answer_text)
+            llm_neg_j, det_neg_j = harbor_judge._split_negatives(neg_j, answer_text)
+            assert llm_neg_r == llm_neg_j
+            assert det_neg_r == det_neg_j
 
-            runner_score = parity_runner.score_task(task, out_path, judge=fake_judge)
-            judge_score = harbor_judge.compute_score(pos_j, neg_j, verdict)
-            assert runner_score == pytest.approx(judge_score, abs=1e-12)
-            assert captured_prompts == [harbor_judge.build_prompt(pos_j, neg_j, answer_text)]
+            verdicts = [
+                {"criteria": {p["id"]: True for p in pos_r}, "negatives": {n["id"]: 0 for n in llm_neg_r}},
+                {
+                    "criteria": {p["id"]: (i % 2 == 0) for i, p in enumerate(pos_r)},
+                    "negatives": {llm_neg_r[0]["id"]: 1, llm_neg_r[1]["id"]: 2},
+                },
+            ]
+            for verdict in verdicts:
+                captured_prompts: list[str] = []
+
+                def fake_judge(prompt: str, _v=verdict) -> dict:
+                    captured_prompts.append(prompt)
+                    return _v
+
+                runner_score = parity_runner.score_task(task, out_path, judge=fake_judge)
+                merged_verdict = {
+                    **verdict,
+                    "negatives": {**verdict["negatives"], **det_neg_j},
+                }
+                judge_score = harbor_judge.compute_score(pos_j, neg_j, merged_verdict)
+                assert runner_score == pytest.approx(judge_score, abs=1e-12)
+                assert captured_prompts == [harbor_judge.build_prompt(pos_j, neg_j, answer_text)]
 
         malformed_or_clamped = [
             {"criteria": {}, "negatives": {neg_r[0]["id"]: 10}},
@@ -756,3 +770,125 @@ def test_spa_party_non_swap_fallback_and_prompt_symmetric(tmp_path):
         expected_score = 1.0 if verdict_bool else (28 / 29)
         assert r_score == pytest.approx(expected_score, abs=1e-12), label
         assert j_score == pytest.approx(expected_score, abs=1e-12), label
+
+
+def test_blb_core_019_three_negatives_and_word_min_symmetry(tmp_path, monkeypatch):
+    """blb-core-019 parses all 3 negatives identically in both scorers, rejects unparsed negative lines,
+    and applies deterministic word-minimum penalties identically across 400/700/799/900-word answers."""
+    core019 = next(t for t in parity_runner.load_tasks("core") if t["id"] == "blb-core-019")
+    harbor_rubric = (DATASETS_DIR / "blb-core-019" / "tests" / "rubric.md").read_text(encoding="utf-8")
+    assert core019["rubric"] == harbor_rubric
+
+    pos_r, neg_r = parity_runner.parse_rubric(core019["rubric"])
+    pos_j, neg_j = harbor_judge.parse_rubric(harbor_rubric)
+    assert pos_r == pos_j
+    assert neg_r == neg_j
+    assert len(neg_r) == 3
+    assert neg_r[2]["id"] == "n3"
+    assert neg_r[2]["penalty"] == 1.0
+
+    # Both raise ValueError on unparsed negative lines
+    bad_rubric = harbor_rubric.rstrip() + "\n4. Lose one point for bad formatting\n"
+    with pytest.raises(ValueError, match="Unparsed negative rubric criterion"):
+        parity_runner.parse_rubric(bad_rubric)
+    with pytest.raises(ValueError, match="Unparsed negative rubric criterion"):
+        harbor_judge.parse_rubric(bad_rubric)
+
+    total_pts = sum(p["points"] for p in pos_r)
+    for n_words, expected_n3 in [(400, 4), (700, 1), (799, 0), (900, 0)]:
+        ans_text = " ".join(["legal"] * n_words) + "\n"
+        ans_path = tmp_path / f"core019_{n_words}.md"
+        ans_path.write_text(ans_text, encoding="utf-8")
+        out_path = tmp_path / f"core019_{n_words}_reward.txt"
+        rubric_path = tmp_path / f"core019_{n_words}_rubric.md"
+        rubric_path.write_text(harbor_rubric, encoding="utf-8")
+
+        llm_verdict = {
+            "criteria": {p["id"]: True for p in pos_r},
+            "negatives": {"n1": 0, "n2": 0},
+        }
+        r_prompts: list[str] = []
+        j_prompts: list[str] = []
+
+        r_score = parity_runner.score_task(
+            core019,
+            ans_path,
+            judge=lambda p, _rp=r_prompts, _v=llm_verdict: (_rp.append(p), _v)[1],
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "judge.py",
+                "--mode",
+                "core",
+                "--rubric",
+                str(rubric_path),
+                "--answer",
+                str(ans_path),
+                "--out",
+                str(out_path),
+            ],
+        )
+        rc = harbor_judge.main(
+            judge=lambda p, _jp=j_prompts, _v=llm_verdict: (_jp.append(p), _v)[1],
+        )
+        assert rc == 0
+        j_score = float(out_path.read_text(encoding="utf-8").strip())
+        expected_score = max(0.0, (total_pts - expected_n3 * 1.0) / total_pts)
+        assert r_score == pytest.approx(expected_score, abs=1e-12), n_words
+        assert j_score == pytest.approx(round(expected_score, 4), abs=1e-4), n_words
+        assert r_prompts == j_prompts
+        assert "n3:" not in r_prompts[0]
+
+
+def test_parity_runner_retry_deadline_terminates_early(tmp_path, monkeypatch):
+    """Both SPA and Core retry loops stop before 16 attempts when JUDGE_TOTAL_TIMEOUT_SEC expires."""
+    monkeypatch.setenv("JUDGE_TOTAL_TIMEOUT_SEC", "10")
+    clock = {"now": 100.0}
+
+    def fake_monotonic():
+        return clock["now"]
+
+    def fake_sleep(s):
+        clock["now"] += s
+
+    monkeypatch.setattr(parity_runner.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(parity_runner.time, "sleep", fake_sleep)
+
+    # SPA mode
+    spa_task = next(t for t in parity_runner.load_tasks("spa") if t["id"] == "blb-spa-001")
+    spa_pred = json.loads(json.dumps(spa_task["ground_truth"]))
+    spa_pred["transfer_taxes"] = "Split equally."
+    spa_out = tmp_path / "spa_deadline.json"
+    spa_out.write_text(json.dumps(spa_pred), encoding="utf-8")
+
+    spa_calls = 0
+
+    def slow_spa(_p):
+        nonlocal spa_calls
+        spa_calls += 1
+        clock["now"] += 4.0
+        raise RuntimeError("gateway timeout")
+
+    with pytest.raises(RuntimeError, match="judge unavailable"):
+        parity_runner.score_task(spa_task, spa_out, judge=slow_spa)
+    assert 1 <= spa_calls < 16
+
+    # Core mode
+    clock["now"] = 200.0
+    core_task = next(t for t in parity_runner.load_tasks("core") if t["id"] == "blb-core-004")
+    core_out = tmp_path / "core_deadline.md"
+    core_out.write_text("Sample response.", encoding="utf-8")
+
+    core_calls = 0
+
+    def slow_core(_p):
+        nonlocal core_calls
+        core_calls += 1
+        clock["now"] += 4.0
+        raise RuntimeError("gateway timeout")
+
+    with pytest.raises(RuntimeError, match="judge unavailable"):
+        parity_runner.score_task(core_task, core_out, judge=slow_core)
+    assert 1 <= core_calls < 16
