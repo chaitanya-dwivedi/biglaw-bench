@@ -655,7 +655,7 @@ def test_spa_party_cross_field_swaps_all_10_tasks_symmetric(tmp_path):
             assert r_rot == pytest.approx(26 / 29, abs=1e-12), (tid, direction)
             assert r_rot == pytest.approx(j_rot, abs=1e-12), (tid, direction)
 
-    assert distinct_ej_count == 27
+    assert distinct_ej_count == 28
 
     # 5) Swap + formatting drift on blb-spa-009.seller (Pfizer, Inc. / Delaware)
     spa009 = next(t for t in tasks if t["id"] == "blb-spa-009")
@@ -892,3 +892,37 @@ def test_parity_runner_retry_deadline_terminates_early(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="judge unavailable"):
         parity_runner.score_task(core_task, core_out, judge=slow_core)
     assert 1 <= core_calls < 16
+
+
+def test_blb_spa_010_party_parsing_symmetry():
+    """blb-spa-010 purchaser & company extract both US/CA entity types and jurisdictions symmetrically."""
+    adapter_path = (
+        BIGLAW_ROOT / "repo" / "src" / "biglawbench" / "src" / "biglawbench" / "adapter.py"
+    )
+    spec = importlib.util.spec_from_file_location("harbor_blb_adapter", adapter_path)
+    adapter_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter_mod)
+
+    spa010 = next(t for t in parity_runner.load_tasks("spa") if t["id"] == "blb-spa-010")
+    gt = spa010["ground_truth"]
+    harbor_gt = json.loads((DATASETS_DIR / "blb-spa-010" / "tests" / "ground_truth.json").read_text(encoding="utf-8"))
+    assert gt == harbor_gt
+
+    assert gt["purchaser"]["entity_type"] == "limited liability company; unlimited liability company"
+    assert gt["purchaser"]["jurisdiction"] == "DE; British Columbia"
+    assert ";;" not in gt["purchaser"]["name"]
+
+    assert gt["company"]["entity_type"] == "corporation; unlimited liability company"
+    assert gt["company"]["jurisdiction"] == "Delaware; British Columbia"
+    assert ";;" not in gt["company"]["name"]
+
+    # Direct parse_party symmetry between adapter.py and parity_runner.py
+    samples = [
+        'Rushmore Investment III LLC (DE limited liability company) - the "US Buyer";\n'
+        '373978 B.C. ULC (British Columbia unlimited liability company) - the "CA Buyer"',
+        'Meal Preparation, Inc. (Delaware corporation) -- the "US Company"\n'
+        'TBMP Canada Cashco ULC (British Columbia unlimited liability company) -- the "CA Company"\n'
+        'and together with any Transferred Subsidiaries, the "Group Companies"',
+    ]
+    for raw in samples:
+        assert parity_runner.parse_party(raw) == adapter_mod.parse_party(raw)

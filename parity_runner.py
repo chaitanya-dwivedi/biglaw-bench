@@ -102,7 +102,7 @@ _CLAUDE_ALIAS_ENV_VARS = (
 
 
 def _parse_single_party(line: str) -> dict[str, str]:
-    line = re.sub(r'\s*-\s*the\s+"[^"]+"\s*$', "", line.strip()).rstrip(";,").strip()
+    line = re.sub(r'\s*-+\s*the\s+"[^"]+"\s*$', "", line.strip().rstrip(";,").strip()).rstrip(";,").strip()
     m = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", line)
     if m:
         name = m.group(1).strip().rstrip(",")
@@ -130,7 +130,7 @@ def parse_party(raw: str) -> dict[str, str]:
         return _parse_single_party(lines[0])
     parsed = [_parse_single_party(ln) for ln in lines]
     return {
-        "name": "; ".join(lines),
+        "name": "; ".join(ln.rstrip(";,").strip() for ln in lines),
         "entity_type": "; ".join(dict.fromkeys(p["entity_type"] for p in parsed if p["entity_type"] != "N/A")) or "N/A",
         "jurisdiction": "; ".join(dict.fromkeys(p["jurisdiction"] for p in parsed if p["jurisdiction"] != "N/A")) or "N/A",
     }
